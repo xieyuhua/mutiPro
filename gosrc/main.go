@@ -155,6 +155,41 @@ func (m *rowModel) removeAt(index int) {
 	m.PublishRowsRemoved(index, index)
 }
 
+// move 把 from 行移到 to 行（to 为移动后的最终位置）。
+//
+// 走「发布两段重排」而不是 RowsReset：RowsReset 会清空当前选中项再回填，
+// 拖动时列表会闪一下。这里用删除 + 插入两条通知，walk 会自动修正当前索引，
+// 选中项始终跟着被拖的那一行。
+func (m *rowModel) move(from, to int) bool {
+	m.mu.Lock()
+	if from < 0 || from >= len(m.rows) || to < 0 || to >= len(m.rows) || from == to {
+		m.mu.Unlock()
+		return false
+	}
+	m.rows = moveSlice(m.rows, from, to)
+	m.mu.Unlock()
+
+	m.PublishRowsRemoved(from, from)
+	m.PublishRowsInserted(to, to)
+	return true
+}
+
+// moveSlice 把 items[from] 移到最终位置 to，返回同一底层数组。
+// 调用方需保证 0 <= from, to < len(items)。
+func moveSlice[T any](items []T, from, to int) []T {
+	if from == to {
+		return items
+	}
+	item := items[from]
+	if from < to {
+		copy(items[from:to], items[from+1:to+1])
+	} else {
+		copy(items[to+1:from+1], items[to:from])
+	}
+	items[to] = item
+	return items
+}
+
 func (m *rowModel) publishAll() {
 	m.mu.Lock()
 	count := len(m.rows)
@@ -238,6 +273,11 @@ type mainWindow struct {
 	notifySentAt map[string]time.Time
 	// web 提供局域网管理页面，未启用时为 nil。
 	web *webServer
+	// drag 记录程序列表的鼠标拖动排序状态。
+	drag dragState
+	// reordering 在拖动重排期间为 true，让 onTableSelection 忽略
+	// walk 自动发出的临时索引变化（删除行时会先设成 -1）。
+	reordering bool
 }
 
 func main() {
@@ -500,6 +540,7 @@ func (w *mainWindow) buildUI() error {
 	_ = w.tabs.SetCurrentIndex(0)
 
 	w.buildTableContextMenu()
+	w.buildTableDrag()
 	return nil
 }
 
@@ -897,6 +938,9 @@ func (w *mainWindow) notifyCrash(r *Runner, code int) {
 // ---------------------------------------------------------------- 选择与详情
 
 func (w *mainWindow) onTableSelection() {
+	if w.reordering || w.drag.dragging {
+		return
+	}
 	r := w.model.runnerAt(w.table.CurrentIndex())
 	if r == nil {
 		w.current = nil
@@ -1281,6 +1325,88 @@ func (w *mainWindow) selectByID(id string) {
 			return
 		}
 	}
+}
+
+// moveProgram 把第 from 个程序移到最终位置 to，同步更新列表模型、
+// runners 切片与配置文件。拖动排序结束后调用。
+//
+// 只调整顺序，不重启任何进程；当前选中的程序跟着原行一起移动，
+// 详情区内容不变。
+func (w *mainWindow) moveProgram(from, to int) bool {
+	if from == to {
+		return false
+	}
+	count := w.model.RowCount()
+	if from < 0 || from >= count || to < 0 || to >= count {
+		return false
+	}
+	moved := w.model.runnerAt(from)
+	if moved == nil {
+		return false
+	}
+	// 选中行不是被拖动的行时，重排后它的新位置要单独算。
+	selected := w.current
+	newSelected := w.model.indexOf(selected)
+	if selected != nil && selected != moved && newSelected >= 0 {
+		newSelected = shiftIndexForMove(newSelected, from, to)
+	} else {
+		newSelected = to
+	}
+
+	// 重排期间屏蔽选中事件：walk 在删除行时会把当前索引临时设成 -1，
+	// 不屏蔽的话详情区会闪一下「未选择程序」。
+	w.reordering = true
+	ok := w.model.move(from, to)
+	w.reordering = false
+	if !ok {
+		return false
+	}
+
+	w.runnersMu.Lock()
+	w.runners = moveSlice(w.runners, from, to)
+	w.runnersMu.Unlock()
+
+	if w.app != nil {
+		if cfgIdx := w.configIndexByID(moved.Config().ID); cfgIdx >= 0 && to < len(w.app.Programs) {
+			w.app.Programs = moveSlice(w.app.Programs, cfgIdx, to)
+		}
+		w.saveConfig()
+	}
+
+	// 详情区不再重新载入：若选中行不是被拖动的行，内容同样没变。
+	w.current = selected
+	if w.table != nil {
+		if selected != nil {
+			_ = w.table.SetCurrentIndex(newSelected)
+		}
+		_ = w.table.Invalidate()
+	}
+	return true
+}
+
+// shiftIndexForMove 计算「把第 from 行移到最终位置 to」后，
+// 原本位于 index 的其它行的新下标。
+func shiftIndexForMove(index, from, to int) int {
+	if index == from {
+		return to
+	}
+	switch {
+	case from < to && index > from && index <= to:
+		return index - 1
+	case from > to && index >= to && index < from:
+		return index + 1
+	}
+	return index
+}
+
+// configIndexByID 返回配置里指定 ID 的下标，找不到时返回 -1。
+func (w *mainWindow) configIndexByID(id string) int {
+	for i, p := range w.app.Programs {
+		if p != nil && p.ID == id {
+			return i
+		}
+	}
+	return -1
 }
 
 func (w *mainWindow) saveConfig() {
